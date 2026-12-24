@@ -12,7 +12,9 @@ CONFIG = {   # نسخهٔ تستی: توکن‌ها اینجا هستند. ای�
     "BAZAAR_RSA_KEY": "MIHNMA0GCSqGSIb3DQEBAQUAA4G7ADCBtwKBrwC0l4oRF1ylw7U/L9dMlUBGWvlrjHS7Arw0H9POimUUpTr/e2ukH7+sya3/3hJ6Nqtmy35yMaJyFXgfCyQTxovNVos6BcU/lc9Nv8G6g1wGiPgO6BxtBFG0RvBScO5aK3FgAy2dN9aEjZCOwUqtdocurtaBLzdkHEPESjfzDJV7gNe0frrywEmbAgRy4mff58uHlC51h552ELdQog5eoxKUTPsFaopZpFMq2PGVrJUCAwEAAQ==",  # کلید عمومی تستی بازار؛ برای انتشار نهایی عوض شود
     "BAZAAR_PACKAGE": "com.crm.messenger",
     "CLAN_BOT_TOKEN": "71321280:OFxJpFlCI270DRCsnhdM9s_M0NMtwyKiNqQ",
-    "CLAN_ADMIN_ID": "",
+    "CLAN_ADMIN_ID": "71322011",
+    "SHOP_BOT_TOKEN": "71867115:-jwD6-JACJts0fBI0-i1pqkNnV4Bdiz0s2A",   # ربات فروشگاهی
+    "SHOP_ADMIN_ID": "71322011",
     "GAPGPT_API_KEY": "",
     "CREATOR_PHONE": "09019187810",
     "MUSIC_BOT_PHONE": "+989034789951",   # ربات موزیک: شماره‌ی اکانت ربات
@@ -3700,6 +3702,292 @@ def run_clan_bot():
         log("clan bot stopped:", repr(e))
 
 
+# ======================= third bot (SHOP) =======================
+SHOP_BOT_CODE = r'''"""ربات فروشگاهی سروش پلاس (فروش فایل با کارت به کارت)
+نصب:  pip install requests
+اجرا: python shop_bot.py
+"""
+import json
+import os
+import sqlite3
+import time
+
+# requests توسط برنامه‌ی اصلی تزریق می‌شود
+
+TOKEN = os.environ.get("SHOP_BOT_TOKEN", "")
+ADMIN_ID = int(os.environ.get("SHOP_ADMIN_ID", "0") or 0)
+API = f"https://api.splus.ir/bot{TOKEN}/"
+
+db = sqlite3.connect(os.path.join(DATA_DIR, "shop.db"))
+db.executescript("""
+CREATE TABLE IF NOT EXISTS sections(id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, section INTEGER,
+  name TEXT, info TEXT, price INTEGER, file_id TEXT, active INTEGER DEFAULT 1);
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user INTEGER,
+  product INTEGER, status TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+""")
+if not db.execute("SELECT 1 FROM settings WHERE key='init'").fetchone():
+    db.execute("INSERT INTO sections(name) VALUES('سلف')")
+    db.execute("INSERT INTO settings VALUES('init','1')")
+    db.commit()
+
+states = {}  # مرحله‌ی فعلی هر کاربر
+
+
+def api(method, **data):
+    if "reply_markup" in data:
+        data["reply_markup"] = json.dumps(data["reply_markup"])
+    try:
+        r = requests.post(API + method, json=data, timeout=40).json()
+    except Exception as e:
+        print(method, "خطای شبکه:", type(e).__name__)
+        return None
+    if not r.get("ok"):
+        print(method, "خطا:", r.get("description"))
+        return None
+    return r["result"]
+
+
+def send(chat, text, rows=None):
+    extra = {}
+    if rows:
+        extra["reply_markup"] = {"inline_keyboard": [
+            [{"text": t, "callback_data": d} for t, d in row] for row in rows]}
+    return api("sendMessage", chat_id=chat, text=text, **extra)
+
+
+def query(sql, *args):
+    cur = db.execute(sql, args)
+    rows = cur.fetchall()
+    db.commit()
+    return rows
+
+
+def card():
+    r = query("SELECT value FROM settings WHERE key='card'")
+    return r[0][0] if r else None
+
+
+def main_menu(chat, user):
+    rows = [[(name, f"sec:{i}")] for i, name in query("SELECT id,name FROM sections")]
+    if user == ADMIN_ID:
+        rows.append([("⚙️ پنل ادمین", "admin")])
+    send(chat, "سلام 👋\nیک گزینه را انتخاب کنید:", rows)
+
+
+def admin_menu(chat):
+    send(chat, "⚙️ پنل ادمین", [
+        [("➕ بخش جدید", "a_newsec"), ("➖ حذف بخش", "a_delsec")],
+        [("➕ محصول جدید", "a_newpro"), ("➖ حذف محصول", "a_delpro")],
+        [("💳 ثبت شماره کارت", "a_card")],
+        [("🏠 منوی اصلی", "home")],
+    ])
+
+
+def deliver(user, pid):
+    name, file_id = query("SELECT name,file_id FROM products WHERE id=?", pid)[0]
+    return api("sendDocument", chat_id=user, document=file_id, caption=name)
+
+
+def admin_callback(chat, data):
+    action, _, arg = data.partition(":")
+    if action == "admin":
+        states.pop(chat, None)
+        admin_menu(chat)
+    elif action == "a_newsec":
+        states[chat] = {"step": "secname"}
+        send(chat, "اسم بخش را بفرست (لغو: /cancel)")
+    elif action == "a_card":
+        states[chat] = {"step": "card"}
+        send(chat, "شماره کارت و نام صاحب کارت را بفرست:")
+    elif action in ("a_newpro", "a_delsec"):
+        prefix = "a_pick" if action == "a_newpro" else "a_rmsec"
+        rows = [[(n, f"{prefix}:{i}")] for i, n in query("SELECT id,name FROM sections")]
+        send(chat, "کدام بخش؟" if rows else "هنوز بخشی نداری.", rows)
+    elif action == "a_pick":
+        states[chat] = {"step": "name", "section": int(arg)}
+        send(chat, "اسم محصول را بفرست:")
+    elif action == "a_rmsec":
+        query("UPDATE products SET active=0 WHERE section=?", int(arg))
+        query("DELETE FROM sections WHERE id=?", int(arg))
+        send(chat, "بخش حذف شد ✅")
+    elif action == "a_delpro":
+        rows = [[(n, f"a_rmpro:{i}")] for i, n in
+                query("SELECT id,name FROM products WHERE active=1")]
+        send(chat, "کدام محصول حذف شود؟" if rows else "محصولی نیست.", rows)
+    elif action == "a_rmpro":
+        query("UPDATE products SET active=0 WHERE id=?", int(arg))
+        send(chat, "محصول حذف شد ✅")
+    elif action in ("ok", "no"):
+        order = query("SELECT user,product FROM orders WHERE id=? AND status='pending'", int(arg))
+        if not order:
+            send(chat, "این سفارش قبلاً بررسی شده.")
+            return
+        user, pid = order[0]
+        if action == "ok":
+            if not deliver(user, pid):
+                send(chat, "ارسال فایل ناموفق بود؛ دوباره دکمه‌ی تأیید را بزن.")
+                return
+            query("UPDATE orders SET status='paid' WHERE id=?", int(arg))
+            send(chat, f"سفارش {arg} تأیید و فایل ارسال شد ✅")
+        else:
+            query("UPDATE orders SET status='rejected' WHERE id=?", int(arg))
+            send(user, f"رسید سفارش {arg} تأیید نشد. با پشتیبانی تماس بگیرید.")
+            send(chat, f"سفارش {arg} رد شد.")
+
+
+def on_callback(cb):
+    api("answerCallbackQuery", callback_query_id=cb["id"])
+    user = cb["from"]["id"]
+    chat = cb["message"]["chat"]["id"]
+    data = cb["data"]
+    action, _, arg = data.partition(":")
+
+    if action == "home":
+        states.pop(user, None)
+        main_menu(chat, user)
+    elif action == "sec":
+        items = query("SELECT id,name,price FROM products WHERE section=? AND active=1", int(arg))
+        rows = [[(f"{n} - {p:,} تومان", f"pro:{i}")] for i, n, p in items]
+        rows.append([("🔙 برگشت", "home")])
+        send(chat, "محصولات:" if items else "فعلاً محصولی نیست.", rows)
+    elif action in ("pro", "buy"):
+        p = query("SELECT name,info,price,section FROM products WHERE id=? AND active=1", int(arg))
+        if not p:
+            send(chat, "این محصول دیگر موجود نیست.")
+            return
+        name, info, price, section = p[0]
+        if action == "pro":
+            send(chat, f"{name}\n\n{info}\n\nقیمت: {price:,} تومان",
+                 [[("🛒 خرید", f"buy:{arg}")], [("🔙 برگشت", f"sec:{section}")]])
+        elif price == 0:
+            deliver(user, int(arg))
+        elif not card():
+            send(chat, "فعلاً امکان پرداخت فعال نیست.")
+        else:
+            states[user] = {"step": "receipt", "product": int(arg)}
+            send(chat, f"مبلغ {price:,} تومان را واریز کنید:\n{card()}\n\n"
+                       "بعد عکس رسید را همین‌جا بفرستید. (لغو: /cancel)")
+    elif user == ADMIN_ID:
+        admin_callback(chat, data)
+
+
+def on_message(msg):
+    if msg["chat"].get("type") != "private":
+        return
+    user = msg["from"]["id"]
+    chat = msg["chat"]["id"]
+    text = (msg.get("text") or "").strip()
+
+    if text == "/id":
+        send(chat, f"آیدی عددی شما: {user}")
+        return
+    if text in ("/start", "/cancel"):
+        states.pop(user, None)
+        main_menu(chat, user)
+        return
+
+    st = states.get(user)
+    if not st:
+        main_menu(chat, user)
+        return
+    step = st["step"]
+
+    if step == "receipt":
+        if not (msg.get("photo") or msg.get("document")):
+            send(chat, "لطفاً عکس رسید را بفرستید.")
+            return
+        cur = db.execute("INSERT INTO orders(user,product,status) VALUES(?,?,'pending')",
+                         (user, st["product"]))
+        db.commit()
+        oid = cur.lastrowid
+        name, price = query("SELECT name,price FROM products WHERE id=?", st["product"])[0]
+        api("forwardMessage", chat_id=ADMIN_ID, from_chat_id=chat, message_id=msg["message_id"])
+        send(ADMIN_ID, f"🧾 سفارش {oid}\nمحصول: {name}\nمبلغ: {price:,}\nکاربر: {user}\n"
+                       "قبل از تأیید، واریز را در حساب بانکی چک کن.",
+             [[("✅ تأیید", f"ok:{oid}"), ("❌ رد", f"no:{oid}")]])
+        states.pop(user)
+        send(chat, f"رسید ثبت شد. شماره سفارش: {oid}\nمنتظر تأیید باشید.")
+        return
+
+    # از اینجا به بعد فقط مرحله‌های ادمین
+    if step == "file":
+        if not msg.get("document"):
+            send(chat, "فایل را به صورت «فایل» بفرست (مثلاً zip).")
+            return
+        query("INSERT INTO products(section,name,info,price,file_id) VALUES(?,?,?,?,?)",
+              st["section"], st["name"], st["info"], st["price"], msg["document"]["file_id"])
+        send(chat, "محصول اضافه شد ✅")
+    elif not text:
+        send(chat, "لطفاً متن بفرست.")
+        return
+    elif step == "secname":
+        query("INSERT INTO sections(name) VALUES(?)", text)
+        send(chat, "بخش اضافه شد ✅")
+    elif step == "card":
+        query("INSERT OR REPLACE INTO settings VALUES('card',?)", text)
+        send(chat, "کارت ثبت شد ✅")
+    elif step == "name":
+        st.update(name=text, step="info")
+        send(chat, "توضیحات محصول را بفرست:")
+        return
+    elif step == "info":
+        st.update(info=text, step="price")
+        send(chat, "قیمت به تومان (فقط عدد، رایگان = 0):")
+        return
+    elif step == "price":
+        if not text.isdecimal():
+            send(chat, "فقط عدد بفرست.")
+            return
+        st.update(price=int(text), step="file")
+        send(chat, "حالا فایل محصول را بفرست:")
+        return
+    states.pop(user)
+    admin_menu(chat)
+
+
+def main():
+    offset = 0
+    print("ربات روشن شد...")
+    while True:
+        updates = api("getUpdates", offset=offset, timeout=30)
+        if updates is None:
+            time.sleep(5)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            try:
+                if "callback_query" in u:
+                    on_callback(u["callback_query"])
+                elif "message" in u:
+                    on_message(u["message"])
+            except Exception as e:
+                print("خطا:", repr(e))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def run_shop_bot():
+    """ربات فروشگاهی در رشته‌ی جدا؛ خطای آن بقیه را متوقف نمی‌کند."""
+    if not os.getenv("SHOP_BOT_TOKEN"):
+        return log("shop bot: no token, skipped")
+    try:
+        try:
+            import requests as rq
+        except ImportError:
+            rq = _requests_shim()
+        mod = types.ModuleType("shop_bot")
+        mod.__dict__.update(requests=rq, DATA_DIR=HERE)
+        exec(compile(SHOP_BOT_CODE, "shop_bot", "exec"), mod.__dict__)
+        mod.main()
+    except Exception as e:
+        log("shop bot stopped:", repr(e))
+
+
 MUSIC_SESSION_B64 = """
 eNrt3G9MG2UcB/Dn2tJ22NKRzMHCyK4qBDZGhIHLcIQ/k7BlRF1hick057Ee66V/7ri7GnDabaUFX7A3W5YJ888SY4
 qSuYjJdJmJGrMX6sQZl6WFREJwagIzG3thRXBeC6RFCo3JYiL5fnLlnrv75Xju2x8vnjSl+UATr3B0myC5WYXeQdYT
@@ -4326,6 +4614,7 @@ if __name__ == "__main__":
     threading.Thread(target=bot_loop, daemon=True).start()
     threading.Thread(target=settle_loop, daemon=True).start()
     threading.Thread(target=run_clan_bot, daemon=True).start()
+    threading.Thread(target=run_shop_bot, daemon=True).start()
     threading.Thread(target=run_music_bot, daemon=True).start()
     threading.Thread(target=run_my_self, daemon=True).start()
     srv = None
